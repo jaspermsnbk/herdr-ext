@@ -1,7 +1,8 @@
 # Git history for Herdr
 
 A **History** side panel, next to Files and Changes, showing the git log of the
-folder the shown tab's terminal is in. Click a commit for its message and files.
+folder the shown tab's terminal is in. Click a commit for its message and files, then a file for its
+syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 
 - `mods/git-history/`: the panel.
 - `mods/history-tabs/`: a clone of Herdr's `tabs` mod with the History button.

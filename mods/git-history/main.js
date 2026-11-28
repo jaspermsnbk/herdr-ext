@@ -1,10 +1,16 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
 import { spaces, panes, focused, exec, theme, settings, window } from "herdr";
+import { highlightRows } from "./highlight.js";
 
 const LIMIT = 500;
 const ROW = 24;
 const POLL = 3000;
+const DIFF_ROW = 18;
+const DIFF_LINES = 3000;
+// Glyphs that take two columns, so the diff is scrollable to the end of such lines.
+const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\ufe30-\ufe6f\uff01-\uff60\p{Emoji_Presentation}]/gu;
+const columns = (text) => text.length + (text.match(WIDE)?.length ?? 0);
 // Reads must not write under .git (no index refresh, no fsmonitor).
 const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
 
@@ -32,6 +38,31 @@ function parseLog(text) {
   });
 }
 
+// Text draws a tab as nothing: pad each to the next 4-column stop.
+const untab = (text) => text.replace(/[^\t]*\t/g, (s) => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
+
+// The hunks of a one-file diff, each line with its number in the new file (old for removals).
+function parseDiff(text) {
+  const lines = text.replace(/\n$/, "").split("\n"), first = lines.findIndex((l) => l.startsWith("@@"));
+  if (first < 0) {
+    const binary = lines.some((l) => l.startsWith("Binary files"));
+    return [{ kind: "", text: binary ? "Binary file · no text diff" : "No text diff (empty file or mode change)" }];
+  }
+  let old = 0, next = 0;
+  const rows = lines.slice(first, first + DIFF_LINES).map((full) => {
+    const line = full.length > 2000 ? `${full.slice(0, 2000)}…` : full;
+    const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
+    if (hunk) { old = +hunk[1]; next = +hunk[2]; return { kind: "@", text: line }; }
+    const kind = line[0], text = untab(line.slice(1)) || " ";
+    if (kind === "-") return { kind, number: old++, text };
+    if (kind === "+") return { kind, number: next++, text };
+    if (kind === " ") { old++; return { kind, number: next++, text }; }
+    return { kind: "", text: line };
+  });
+  if (lines.length - first > DIFF_LINES) rows.push({ kind: "", text: `Showing the first ${DIFF_LINES} lines` });
+  return rows;
+}
+
 export default class GitHistory extends View {
   init(_props, cx) {
     this.lastPane = {};
@@ -45,7 +76,7 @@ export default class GitHistory extends View {
 
   reset() {
     this.rows = []; this.root = null; this.head = ""; this.state = null;
-    this.message = "Loading…"; this.selected = null; this.detail = null;
+    this.message = "Loading…"; this.select(null);
   }
 
   // The folder of the shown tab: its focused terminal, else the one focused
@@ -80,7 +111,7 @@ export default class GitHistory extends View {
       let changed = false;
       const show = (message) => {
         changed = this.message !== message || this.rows.length > 0;
-        this.rows = []; this.root = null; this.state = null; this.selected = null; this.detail = null;
+        this.rows = []; this.root = null; this.state = null; this.select(null);
         this.message = message;
       };
       try {
@@ -109,7 +140,7 @@ export default class GitHistory extends View {
         this.root = root; this.state = state; this.message = null;
         this.head = branch.stdout.trim() || "detached HEAD";
         if (this.selected && !this.rows.some((r) => r.hash === this.selected)) {
-          this.selected = null; this.detail = null;
+          this.select(null);
         }
         changed = true;
       } catch (error) {
@@ -123,9 +154,12 @@ export default class GitHistory extends View {
     });
   }
 
+  select(hash) {
+    this.selected = hash; this.detail = null; this.file = null; this.diff = null;
+  }
+
   pick(hash, cx) {
-    this.selected = this.selected === hash ? null : hash;
-    this.detail = null;
+    this.select(this.selected === hash ? null : hash);
     cx.notify();
     if (!this.selected) return;
     const { on } = this.location(), root = this.root, visit = this.visit;
@@ -134,12 +168,13 @@ export default class GitHistory extends View {
       try {
         const r = await exec("git", [
           ...READ, "show", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
-          "--diff-merges=first-parent", "--numstat", "--date=format:%Y-%m-%d %H:%M",
+          "--diff-merges=first-parent", "--numstat", "-z", "--date=format:%Y-%m-%d %H:%M",
           "--format=%an%x00%ae%x00%ad%x00%B%x00", hash, "--",
         ], { cwd: root, on });
         if (r.code !== 0) throw new Error(r.stderr.trim());
-        const [author, email, date, body, stats = ""] = r.stdout.split("\0");
-        const files = stats.split("\n").filter(Boolean).map((line) => {
+        // -z keeps paths unquoted: one NUL-terminated entry per file after the message.
+        const [author, email, date, body, ...stats] = r.stdout.split("\0");
+        const files = stats.map((s) => s.replace(/^\n+/, "")).filter(Boolean).map((line) => {
           const [add, del, ...path] = line.split("\t");
           return { add, del, path: path.join("\t") };
         });
@@ -149,6 +184,32 @@ export default class GitHistory extends View {
       }
       if (visit !== this.visit || this.selected !== hash) return;
       this.detail = detail;
+      cx.notify();
+    });
+  }
+
+  pickFile(path, cx) {
+    this.file = this.file === path ? null : path;
+    this.diff = null;
+    cx.notify();
+    if (!this.file) return;
+    const { on } = this.location(), root = this.root, visit = this.visit, hash = this.selected;
+    cx.spawn(async (cx) => {
+      let diff;
+      try {
+        const r = await exec("git", [
+          ...READ, "--literal-pathspecs", "show", "--format=", "--no-color", "--no-ext-diff",
+          "--no-textconv", "--no-renames", "--diff-merges=first-parent", "--patch", hash, "--", path,
+        ], { cwd: root, on });
+        if (r.code !== 0) throw new Error(r.stderr.trim());
+        diff = highlightRows(parseDiff(r.stdout), path);
+      } catch (error) {
+        diff = [{ kind: "", text: `Cannot show this diff: ${error}` }];
+      }
+      if (visit !== this.visit || this.selected !== hash || this.file !== path) return;
+      this.diff = diff;
+      // About 7px a character at 11px, plus the gutter.
+      this.diffWidth = diff.reduce((n, row) => Math.max(n, columns(row.text)), 0) * 7 + 70;
       cx.notify();
     });
   }
@@ -173,20 +234,49 @@ export default class GitHistory extends View {
 
   details(t, mono) {
     const d = this.detail;
-    const box = v_flex().id("detail").flex_1().min_h(0).overflow_y_scroll().p(12).gap(4).border_t(1).border_color(t.border);
-    if (!d) return box.child(div().text_color(t.dim).child("Loading commit…"));
-    if (d.error) return box.child(div().text_color(t.ansi1).child(d.error));
-    return box
+    const box = v_flex().id("detail").absolute().inset_0().overflow_y_scroll().p(12).gap(4);
+    const frame = (content) => div().flex_1().min_h(0).relative().border_t(1).border_color(t.border).child(content);
+    if (!d) return frame(box.child(div().text_color(t.dim).child("Loading commit…")));
+    if (d.error) return frame(box.child(div().text_color(t.ansi1).child(d.error)));
+    return frame(box
       .child(div().font_family(mono).text_size(11).text_color(t.dim).child(this.selected))
       .child(div().text_size(11).text_color(t.muted).child(`${d.author} <${d.email}> · ${d.date}`))
-      .child(v_flex().py(6).children(d.body.split("\n").map((l) => div().min_h(18).child(l))))
+      .child(v_flex().flex_none().py(6).children(d.body.split("\n").map((l) => div().min_h(18).child(l))))
       .children(d.files.map((f) =>
-        h_flex().gap(8).flex_none().font_family(mono).text_size(11)
+        h_flex().id(`file-${f.path}`).h(22).px(6).gap(8).flex_none().items_center().rounded(5).font_family(mono).text_size(11)
+          .cursor_pointer().when(this.file === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.pickFile(f.path, cx))
           .child(div().flex_1().min_w(0).truncate().child(f.path))
           .when(f.add === "-", (e) => e.child(div().text_color(t.dim).child("binary")))
           .when(f.add !== "-", (e) => e
             .child(div().text_color(t.ansi2).child(`+${f.add}`))
-            .child(div().text_color(t.ansi1).child(`−${f.del}`)))));
+            .child(div().text_color(t.ansi1).child(`−${f.del}`))))));
+  }
+
+  diffRow({ kind, number, text, spans }, t) {
+    if (kind === "@") return div().w_full().h(DIFF_ROW).flex_none().px(12).truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w_full().h(DIFF_ROW).flex_none().gap(10).items_center()
+      .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
+      .child(div().w(40).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+      .child(h_flex().flex_1().min_w(0).whitespace_nowrap().children((spans ?? [[text, null]]).map(([part, color]) =>
+        div().flex_none().whitespace_nowrap().when(color !== null, (e) => e.text_color(t[color])).child(part))));
+  }
+
+  diffView(t, mono) {
+    const rows = this.diff ?? [{ kind: "", text: "Loading diff…" }];
+    const width = this.diff ? this.diffWidth : 0;
+    return v_flex().flex_1().min_h(0).border_t(1).border_color(t.border)
+      .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(this.file))
+        .child(div().id("diff-close").px(6).rounded(4).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover))
+          .on_click((_e, cx) => this.pickFile(this.file, cx)).child("×")))
+      .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
+        // The scrollbar wrapper drops absolute positioning, so the area is sized instead.
+        // An id per file opens each one scrolled to the left.
+        .child(div().id(`diff-x-${this.selected}-${this.file}`).size_full().overflow_x_scrollbar()
+          .child(div().w_full().min_w(width).h_full().child(v_virtual_list("diff-list", rows.length, DIFF_ROW, (i) => String(i),
+            (range) => rows.slice(range.start, range.end).map((r) => this.diffRow(r, t))).size_full())))
+        .child(Scrollbar.vertical("diff-list").viewport_from_layout().absolute().inset_0()));
   }
 
   render(cx) {
@@ -215,6 +305,7 @@ export default class GitHistory extends View {
           (range) => rows.slice(range.start, range.end).map((r, i) => this.row(r, range.start + i, t, mono, graphWidth))).size_full()
           .on_item_click((key, cx) => { if (!key.startsWith("graph-")) this.pick(key, cx); })))
         .child(Scrollbar.vertical("history-list").viewport_from_layout().absolute().inset_0())))
-      .when(Boolean(this.selected), (e) => e.child(this.details(t, mono)));
+      .when(Boolean(this.selected), (e) => e.child(this.details(t, mono)))
+      .when(Boolean(this.file), (e) => e.child(this.diffView(t, mono)));
   }
 }
