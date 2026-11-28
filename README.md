@@ -5,6 +5,7 @@ folder the shown tab's terminal is in. Click a commit for its message and files,
 syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 
 - `mods/git-history/`: the panel. Drag its dividers up or down to resize sections.
+  A− / A+ in its header change the text size (Large by default).
 - `mods/history-tabs/`: a clone of Herdr's `tabs` mod with the History button.
 - `mods/history-changes/`: a clone of Herdr's `changes` mod with the same highlighting.
   Its `highlight.js` is a copy of the one in `git-history`: keep them the same.

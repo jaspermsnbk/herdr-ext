@@ -6,9 +6,13 @@ import { highlightRows } from "./highlight.js";
 const LIMIT = 500;
 const ROW = 24;
 const POLL = 3000;
-const DIFF_ROW = 18;
+// Text sizes to choose from with A− / A+. Everything in the panel scales with
+// the choice; the other numbers here are written for a 12px base.
+const FONT_SIZES = [["Small", 12], ["Medium", 14], ["Large", 16], ["Extra large", 18]];
+const DEFAULT_FONT = "Large";
+const diffRowHeight = (size) => Math.ceil(size * 1.6);
+const charWidth = (size) => size * 0.64;
 const DIFF_LINES = 3000;
-const HEADER = 42;
 const HANDLE = 7;
 // The least each section can be dragged to.
 const MIN_LIST = 60, MIN_DETAIL = 60, MIN_DIFF = 80;
@@ -71,6 +75,8 @@ function parseDiff(text) {
 export default class GitHistory extends View {
   init(_props, cx) {
     this.lastPane = {};
+    const stored = localStorage.getItem("font");
+    this.font = FONT_SIZES.some(([name]) => name === stored) ? stored : DEFAULT_FONT;
     this.panelHeight = 0;
     this.drag = null;
     // Dragged heights are kept; null means an even share of the panel.
@@ -221,16 +227,44 @@ export default class GitHistory extends View {
       }
       if (visit !== this.visit || this.selected !== hash || this.file !== path) return;
       this.diff = diff;
-      // About 7px a character at 11px, plus the gutter.
-      this.diffWidth = diff.reduce((n, row) => Math.max(n, columns(row.text)), 0) * 7 + 70;
+      this.diffColumns = diff.reduce((n, row) => Math.max(n, columns(row.text)), 0);
       cx.notify();
     });
+  }
+
+  // A size written for the 12px base, at the chosen font size.
+  px(n) {
+    const base = FONT_SIZES.find(([name]) => name === this.font)[1];
+    return Math.round(n * base / 12);
+  }
+
+  headerHeight() {
+    return Math.max(42, this.px(32));
+  }
+
+  zoomFont(by, cx) {
+    const index = FONT_SIZES.findIndex(([name]) => name === this.font);
+    const next = FONT_SIZES[index + by];
+    if (!next) return;
+    this.font = next[0];
+    localStorage.setItem("font", this.font);
+    cx.notify();
+  }
+
+  fontButton(id, label, by, t) {
+    const index = FONT_SIZES.findIndex(([name]) => name === this.font);
+    const enabled = Boolean(FONT_SIZES[index + by]);
+    return div().id(id).flex_none().px(6).py(2).rounded(5).text_size(12)
+      .text_color(enabled ? t.muted : t.dim)
+      .when(enabled, (e) => e.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
+        .on_click((_e, cx) => this.zoomFont(by, cx)))
+      .child(label);
   }
 
   // Section heights that fit the panel. The commit list takes what is left.
   heights() {
     const handles = this.file ? 2 : 1;
-    const room = Math.max(0, (this.panelHeight || 600) - HEADER - handles * HANDLE);
+    const room = Math.max(0, (this.panelHeight || 600) - this.headerHeight() - handles * HANDLE);
     const share = room / (handles + 1);
     const diff = this.file
       ? clamp(this.sizes.diff ?? share, MIN_DIFF, Math.max(MIN_DIFF, room - MIN_LIST - MIN_DETAIL))
@@ -282,19 +316,19 @@ export default class GitHistory extends View {
   row(r, index, t, mono, graphWidth) {
     const graph = div().w(graphWidth).flex_none().overflow_hidden().whitespace_nowrap()
       .font_family(mono).text_color(t.accent).child(r.graph);
-    const line = h_flex().id(`row-${r.hash ?? index}`).w_full().h(ROW).flex_none().px(10).gap(8).items_center().child(graph);
+    const line = h_flex().id(`row-${r.hash ?? index}`).w_full().h(this.px(ROW)).flex_none().px(10).gap(8).items_center().child(graph);
     if (!r.hash) return line;
     return line.cursor_pointer()
       .when(this.selected === r.hash, (e) => e.bg(t.selected))
       .hover((s) => s.bg(t.hover))
-      .child(div().flex_none().font_family(mono).text_size(11).text_color(t.dim).child(r.short))
+      .child(div().flex_none().font_family(mono).text_size(this.px(11)).text_color(t.dim).child(r.short))
       .children(r.refs.slice(0, 2).map((ref) =>
-        div().flex_none().max_w(110).truncate().px(5).rounded(4).border_1().border_color(t.border)
-          .text_size(10).text_color(ref.startsWith("HEAD") ? t.accent : t.muted)
+        div().flex_none().max_w(this.px(110)).truncate().px(5).rounded(4).border_1().border_color(t.border)
+          .text_size(this.px(10)).text_color(ref.startsWith("HEAD") ? t.accent : t.muted)
           .child(ref.replace("HEAD -> ", ""))))
-      .when(r.refs.length > 2, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${r.refs.length - 2}`)))
+      .when(r.refs.length > 2, (e) => e.child(div().flex_none().text_size(this.px(10)).text_color(t.dim).child(`+${r.refs.length - 2}`)))
       .child(div().flex_1().min_w(0).truncate().child(r.subject))
-      .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(r.time)));
+      .child(div().flex_none().text_size(this.px(11)).text_color(t.dim).child(ago(r.time)));
   }
 
   details(t, mono, height) {
@@ -304,11 +338,11 @@ export default class GitHistory extends View {
     if (!d) return frame(box.child(div().text_color(t.dim).child("Loading commit…")));
     if (d.error) return frame(box.child(div().text_color(t.ansi1).child(d.error)));
     return frame(box
-      .child(div().font_family(mono).text_size(11).text_color(t.dim).child(this.selected))
-      .child(div().text_size(11).text_color(t.muted).child(`${d.author} <${d.email}> · ${d.date}`))
-      .child(v_flex().flex_none().py(6).children(d.body.split("\n").map((l) => div().min_h(18).child(l))))
+      .child(div().font_family(mono).text_size(this.px(11)).text_color(t.dim).child(this.selected))
+      .child(div().text_size(this.px(11)).text_color(t.muted).child(`${d.author} <${d.email}> · ${d.date}`))
+      .child(v_flex().flex_none().py(6).children(d.body.split("\n").map((l) => div().min_h(this.px(18)).child(l))))
       .children(d.files.map((f) =>
-        h_flex().id(`file-${f.path}`).h(22).px(6).gap(8).flex_none().items_center().rounded(5).font_family(mono).text_size(11)
+        h_flex().id(`file-${f.path}`).h(this.px(22)).px(6).gap(8).flex_none().items_center().rounded(5).font_family(mono).text_size(this.px(11))
           .cursor_pointer().when(this.file === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.pickFile(f.path, cx))
           .child(div().flex_1().min_w(0).truncate().child(f.path))
@@ -318,29 +352,32 @@ export default class GitHistory extends View {
             .child(div().text_color(t.ansi1).child(`−${f.del}`))))));
   }
 
-  diffRow({ kind, number, text, spans }, t) {
-    if (kind === "@") return div().w_full().h(DIFF_ROW).flex_none().px(12).truncate().bg(t.raised).text_color(t.dim).child(text);
-    return h_flex().w_full().h(DIFF_ROW).flex_none().gap(10).items_center()
+  diffRow({ kind, number, text, spans }, t, size) {
+    const height = diffRowHeight(size);
+    if (kind === "@") return div().w_full().h(height).flex_none().px(12).truncate().bg(t.raised).text_color(t.dim).child(text);
+    return h_flex().w_full().h(height).flex_none().gap(10).items_center()
       .when(kind === "+", (e) => e.bg(t.ansi2 + "18")).when(kind === "-", (e) => e.bg(t.ansi1 + "18"))
-      .child(div().w(40).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
+      .child(div().w(Math.ceil(charWidth(size) * 5)).flex_none().text_right().text_color(t.dim).child(number === undefined ? "" : String(number)))
       .child(h_flex().flex_1().min_w(0).whitespace_nowrap().children((spans ?? [[text, null]]).map(([part, color]) =>
         div().flex_none().whitespace_nowrap().when(color !== null, (e) => e.text_color(t[color])).child(part))));
   }
 
   diffView(t, mono, height) {
     const rows = this.diff ?? [{ kind: "", text: "Loading diff…" }];
-    const width = this.diff ? this.diffWidth : 0;
+    const size = this.px(12), rowHeight = diffRowHeight(size);
+    // The longest line, plus the gutter and its gap.
+    const width = this.diff ? (this.diffColumns + 5) * charWidth(size) + 24 : 0;
     return v_flex().h(height).flex_none()
-      .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.muted).child(this.file))
+      .child(h_flex().h(this.px(26)).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().text_size(this.px(12)).text_color(t.muted).child(this.file))
         .child(div().id("diff-close").px(6).rounded(4).cursor_pointer().text_color(t.dim).hover((s) => s.bg(t.hover))
           .on_click((_e, cx) => this.pickFile(this.file, cx)).child("×")))
-      .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(11)
+      .child(div().flex_1().min_h(0).relative().font_family(mono).text_size(size)
         // The scrollbar wrapper drops absolute positioning, so the area is sized instead.
         // An id per file opens each one scrolled to the left.
         .child(div().id(`diff-x-${this.selected}-${this.file}`).size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(width).h_full().child(v_virtual_list("diff-list", rows.length, DIFF_ROW, (i) => String(i),
-            (range) => rows.slice(range.start, range.end).map((r) => this.diffRow(r, t))).size_full())))
+          .child(div().w_full().min_w(width).h_full().child(v_virtual_list("diff-list", rows.length, rowHeight, (i) => String(i),
+            (range) => rows.slice(range.start, range.end).map((r) => this.diffRow(r, t, size))).size_full())))
         .child(Scrollbar.vertical("diff-list").viewport_from_layout().absolute().inset_0()));
   }
 
@@ -353,7 +390,7 @@ export default class GitHistory extends View {
     const rows = this.rows;
     const commits = rows.filter((r) => r.hash).length;
     // A very branchy history is clipped rather than pushing the subjects off.
-    const graphWidth = Math.min(96, Math.max(1, ...rows.map((r) => r.graph.trimEnd().length)) * 8);
+    const graphWidth = Math.min(this.px(96), Math.max(1, ...rows.map((r) => r.graph.trimEnd().length)) * this.px(8));
     const name = (this.root ?? cwd ?? "").split("/").filter(Boolean).pop() ?? "";
 
     const size = this.heights();
@@ -364,16 +401,19 @@ export default class GitHistory extends View {
       })
       .on_window_mouse_move((e, cx) => this.moveDrag(e, cx))
       .on_window_mouse_up("left", (_e, cx) => this.endDrag(cx)).rounded(10).overflow_hidden()
-      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12)
-      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
-        .child(div().flex_none().text_size(13).font_semibold().child("History"))
+      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(this.px(12))
+      .child(h_flex().h(this.headerHeight()).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_none().text_size(this.px(13)).font_semibold().child("History"))
         .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
           .child(this.root ? `${name} · ${this.head}` : name))
-        .when(commits > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
-          .child(commits === LIMIT ? `latest ${LIMIT}` : `${commits} commits`))))
+        .when(commits > 0, (e) => e.child(div().flex_none().text_size(this.px(11)).text_color(t.dim)
+          .child(commits === LIMIT ? `latest ${LIMIT}` : `${commits} commits`)))
+        .child(h_flex().flex_none().items_center()
+          .child(this.fontButton("font-smaller", "A−", -1, t))
+          .child(this.fontButton("font-larger", "A+", 1, t))))
       .when(Boolean(this.message), (e) => e.child(div().p(14).text_color(t.dim).child(this.message)))
       .when(!this.message, (e) => e.child(div().flex_1().min_h(0).relative()
-        .child(div().absolute().inset_0().child(v_virtual_list("history-list", rows.length, ROW, (i) => rows[i].hash ?? `graph-${i}`,
+        .child(div().absolute().inset_0().child(v_virtual_list("history-list", rows.length, this.px(ROW), (i) => rows[i].hash ?? `graph-${i}`,
           (range) => rows.slice(range.start, range.end).map((r, i) => this.row(r, range.start + i, t, mono, graphWidth))).size_full()
           .on_item_click((key, cx) => { if (!key.startsWith("graph-")) this.pick(key, cx); })))
         .child(Scrollbar.vertical("history-list").viewport_from_layout().absolute().inset_0())))
