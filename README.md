@@ -13,14 +13,17 @@ syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 
 ## Install
 
-These are copies, not links: after editing, copy again.
+With herdr-app installed and running:
 
 ```sh
-cp -r mods/git-history mods/history-tabs mods/history-changes ~/.config/herdr-app/mods/
-cp layouts/main-history.json ~/.config/herdr-app/layouts/
-herdr-app check ~/.config/herdr-app/mods/git-history
-herdr-app do layout.switch --name main-history
+./install.sh
 ```
+
+It checks the mods, copies them and the layout into `~/.config/herdr-app` (or
+`$HERDR_APP_HOME`), backs up any file it replaces under `backups/` there, and
+switches to the layout. `--no-switch` only installs.
+
+These are copies, not links: after editing, run it again.
 
 ## Debugging
 
