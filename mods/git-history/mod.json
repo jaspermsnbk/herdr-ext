@@ -1,0 +1,11 @@
+{
+  "place": "none",
+  "palette": [
+    {
+      "title": "Git history",
+      "command": "pane.split",
+      "args": { "direction": "right", "mod": "git-history" },
+      "words": "git log commits"
+    }
+  ]
+}

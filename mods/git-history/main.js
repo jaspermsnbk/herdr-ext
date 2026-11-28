@@ -1,0 +1,220 @@
+import { View, div } from "gpui-kit";
+import { v_flex, h_flex, Scrollbar, v_virtual_list } from "gpui-base";
+import { spaces, panes, focused, exec, theme, settings, window } from "herdr";
+
+const LIMIT = 500;
+const ROW = 24;
+const POLL = 3000;
+// Reads must not write under .git (no index refresh, no fsmonitor).
+const READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"];
+
+function ago(seconds) {
+  const s = Math.max(0, Date.now() / 1000 - seconds);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  if (s < 86400 * 30) return `${Math.floor(s / 86400)}d`;
+  if (s < 86400 * 365) return `${Math.floor(s / (86400 * 30))}mo`;
+  return `${Math.floor(s / (86400 * 365))}y`;
+}
+
+// `git log --graph` lines: commits carry \x1f-separated fields after the graph,
+// the lines between them are graph only.
+function parseLog(text) {
+  return text.split("\n").filter(Boolean).map((line) => {
+    const [graph, hash, short, author, time, refs, ...subject] = line.split("\x1f");
+    if (!hash) return { graph };
+    return {
+      graph, hash, short, author, time: Number(time),
+      refs: refs ? refs.split(", ") : [],
+      subject: subject.join("\x1f"),
+    };
+  });
+}
+
+export default class GitHistory extends View {
+  init(_props, cx) {
+    this.lastPane = {};
+    this.rows = [];
+    this.reset();
+    this.refresh(cx);
+    cx.timer.every(POLL, (cx) => {
+      if (window()?.visible !== false) this.refresh(cx);
+    });
+  }
+
+  reset() {
+    this.rows = []; this.root = null; this.head = ""; this.state = null;
+    this.message = "Loading…"; this.selected = null; this.detail = null;
+  }
+
+  // The folder of the shown tab: its focused terminal, else the one focused
+  // last (this panel itself may hold the focus), else its first terminal.
+  location() {
+    const f = focused(), space = spaces().find((s) => s.active);
+    if (f && f.pane === null) {
+      const on = f.terminal?.includes("/") ? f.terminal.split("/")[0] : null;
+      return { cwd: f.cwd, on };
+    }
+    const terms = panes().filter((p) => p.tab === f?.tab && p.terminal);
+    const current = terms.find((p) => p.pane === f?.pane);
+    if (current) this.lastPane[f.tab] = current.pane;
+    const pane = current ?? terms.find((p) => p.pane === this.lastPane[f?.tab]) ?? terms[0];
+    return { cwd: pane?.cwd ?? null, on: space?.machine ?? null };
+  }
+
+  refresh(cx) {
+    const { cwd, on } = this.location(), key = JSON.stringify([cwd, on]);
+    if (key !== this.key) {
+      this.key = key;
+      this.visit = (this.visit ?? 0) + 1;
+      this.loading = false;
+      this.reset();
+    }
+    if (this.loading) return;
+    if (!cwd) { this.message = "No folder"; return; }
+    this.loading = true;
+    // Results from a folder we have since left are dropped.
+    const visit = this.visit, current = () => visit === this.visit;
+    cx.spawn(async (cx) => {
+      let changed = false;
+      const show = (message) => {
+        changed = this.message !== message || this.rows.length > 0;
+        this.rows = []; this.root = null; this.state = null; this.selected = null; this.detail = null;
+        this.message = message;
+      };
+      try {
+        const git = (args) => exec("git", [...READ, ...args], { cwd, on });
+        const top = await git(["rev-parse", "--show-toplevel"]);
+        if (!current()) return;
+        if (top.code !== 0) return show("Not a git repository");
+        // Every ref and what it points at, plus HEAD: the log is read again only when this moves.
+        const [refs, head] = await Promise.all([
+          git(["for-each-ref", "--format=%(objectname) %(refname)"]),
+          git(["rev-parse", "--symbolic-full-name", "HEAD", "--verify", "HEAD"]),
+        ]);
+        const branch = await git(["branch", "--show-current"]);
+        if (!current()) return;
+        if (head.code !== 0) return show("No commits yet");
+        const root = top.stdout.trim();
+        const state = [root, branch.stdout, head.stdout, refs.stdout].join("\n");
+        if (state === this.state) return;
+        const log = await git([
+          "log", "--graph", "--no-color", "--decorate=short", "-n", String(LIMIT),
+          "--pretty=format:%x1f%H%x1f%h%x1f%an%x1f%at%x1f%D%x1f%s", "HEAD", "--",
+        ]);
+        if (!current()) return;
+        if (log.code !== 0) return show(log.stderr.trim());
+        this.rows = parseLog(log.stdout);
+        this.root = root; this.state = state; this.message = null;
+        this.head = branch.stdout.trim() || "detached HEAD";
+        if (this.selected && !this.rows.some((r) => r.hash === this.selected)) {
+          this.selected = null; this.detail = null;
+        }
+        changed = true;
+      } catch (error) {
+        if (current()) show(String(error));
+      } finally {
+        if (current()) this.loading = false;
+        // Relative times age even when nothing else moves.
+        const minute = Math.floor(Date.now() / 60000);
+        if (changed || minute !== this.minute) { this.minute = minute; cx.notify(); }
+      }
+    });
+  }
+
+  pick(hash, cx) {
+    this.selected = this.selected === hash ? null : hash;
+    this.detail = null;
+    cx.notify();
+    if (!this.selected) return;
+    const { on } = this.location(), root = this.root, visit = this.visit;
+    cx.spawn(async (cx) => {
+      let detail;
+      try {
+        const r = await exec("git", [
+          ...READ, "show", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+          "--diff-merges=first-parent", "--numstat", "--date=format:%Y-%m-%d %H:%M",
+          "--format=%an%x00%ae%x00%ad%x00%B%x00", hash, "--",
+        ], { cwd: root, on });
+        if (r.code !== 0) throw new Error(r.stderr.trim());
+        const [author, email, date, body, stats = ""] = r.stdout.split("\0");
+        const files = stats.split("\n").filter(Boolean).map((line) => {
+          const [add, del, ...path] = line.split("\t");
+          return { add, del, path: path.join("\t") };
+        });
+        detail = { author, email, date, body: body.trim(), files };
+      } catch (error) {
+        detail = { error: String(error) };
+      }
+      if (visit !== this.visit || this.selected !== hash) return;
+      this.detail = detail;
+      cx.notify();
+    });
+  }
+
+  row(r, index, t, mono, graphWidth) {
+    const graph = div().w(graphWidth).flex_none().overflow_hidden().whitespace_nowrap()
+      .font_family(mono).text_color(t.accent).child(r.graph);
+    const line = h_flex().id(`row-${r.hash ?? index}`).w_full().h(ROW).flex_none().px(10).gap(8).items_center().child(graph);
+    if (!r.hash) return line;
+    return line.cursor_pointer()
+      .when(this.selected === r.hash, (e) => e.bg(t.selected))
+      .hover((s) => s.bg(t.hover))
+      .child(div().flex_none().font_family(mono).text_size(11).text_color(t.dim).child(r.short))
+      .children(r.refs.slice(0, 2).map((ref) =>
+        div().flex_none().max_w(110).truncate().px(5).rounded(4).border_1().border_color(t.border)
+          .text_size(10).text_color(ref.startsWith("HEAD") ? t.accent : t.muted)
+          .child(ref.replace("HEAD -> ", ""))))
+      .when(r.refs.length > 2, (e) => e.child(div().flex_none().text_size(10).text_color(t.dim).child(`+${r.refs.length - 2}`)))
+      .child(div().flex_1().min_w(0).truncate().child(r.subject))
+      .child(div().flex_none().text_size(11).text_color(t.dim).child(ago(r.time)));
+  }
+
+  details(t, mono) {
+    const d = this.detail;
+    const box = v_flex().id("detail").flex_1().min_h(0).overflow_y_scroll().p(12).gap(4).border_t(1).border_color(t.border);
+    if (!d) return box.child(div().text_color(t.dim).child("Loading commit…"));
+    if (d.error) return box.child(div().text_color(t.ansi1).child(d.error));
+    return box
+      .child(div().font_family(mono).text_size(11).text_color(t.dim).child(this.selected))
+      .child(div().text_size(11).text_color(t.muted).child(`${d.author} <${d.email}> · ${d.date}`))
+      .child(v_flex().py(6).children(d.body.split("\n").map((l) => div().min_h(18).child(l))))
+      .children(d.files.map((f) =>
+        h_flex().gap(8).flex_none().font_family(mono).text_size(11)
+          .child(div().flex_1().min_w(0).truncate().child(f.path))
+          .when(f.add === "-", (e) => e.child(div().text_color(t.dim).child("binary")))
+          .when(f.add !== "-", (e) => e
+            .child(div().text_color(t.ansi2).child(`+${f.add}`))
+            .child(div().text_color(t.ansi1).child(`−${f.del}`)))));
+  }
+
+  render(cx) {
+    // Switching tab or pane, or `cd`, redraws: follow it without waiting for the poll.
+    const { cwd, on } = this.location();
+    if (JSON.stringify([cwd, on]) !== this.key) this.refresh(cx);
+
+    const t = theme(), mono = settings().font_family ?? "JetBrains Mono";
+    const rows = this.rows;
+    const commits = rows.filter((r) => r.hash).length;
+    // A very branchy history is clipped rather than pushing the subjects off.
+    const graphWidth = Math.min(96, Math.max(1, ...rows.map((r) => r.graph.trimEnd().length)) * 8);
+    const name = (this.root ?? cwd ?? "").split("/").filter(Boolean).pop() ?? "";
+
+    return v_flex().id("git-history").size_full().min_h(0).rounded(10).overflow_hidden()
+      .bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12)
+      .child(h_flex().h(42).flex_none().px(14).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_none().text_size(13).font_semibold().child("History"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+          .child(this.root ? `${name} · ${this.head}` : name))
+        .when(commits > 0, (e) => e.child(div().flex_none().text_size(11).text_color(t.dim)
+          .child(commits === LIMIT ? `latest ${LIMIT}` : `${commits} commits`))))
+      .when(Boolean(this.message), (e) => e.child(div().p(14).text_color(t.dim).child(this.message)))
+      .when(!this.message, (e) => e.child(div().flex_1().min_h(0).relative()
+        .child(div().absolute().inset_0().child(v_virtual_list("history-list", rows.length, ROW, (i) => rows[i].hash ?? `graph-${i}`,
+          (range) => rows.slice(range.start, range.end).map((r, i) => this.row(r, range.start + i, t, mono, graphWidth))).size_full()
+          .on_item_click((key, cx) => { if (!key.startsWith("graph-")) this.pick(key, cx); })))
+        .child(Scrollbar.vertical("history-list").viewport_from_layout().absolute().inset_0())))
+      .when(Boolean(this.selected), (e) => e.child(this.details(t, mono)));
+  }
+}
