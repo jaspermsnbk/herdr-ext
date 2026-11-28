@@ -55,10 +55,72 @@ const FILENAMES = { dockerfile: "shell", makefile: "shell", ".bashrc": "shell", 
 
 const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+// Names a fenced code block may use that aren't file extensions.
+const FENCES = { javascript: "js", typescript: "ts", python: "py", ruby: "rb", rust: "rs", shell: "sh", console: "sh", golang: "go", "c++": "cpp", csharp: "cs", kotlin: "kt" };
+
+const MARKDOWN = new Set(["md", "markdown", "mdx"]);
+
+// Inline Markdown: code, comments, links, bold, italic and bare URLs.
+const INLINE = /(`+)[^`]*?\1|<!--.*?-->|!?\[[^\]]*\]\([^)]*\)|\*\*[^*]+\*\*|__[^_]+__|(?<![*\w])\*[^*\s][^*]*\*|(?<![\w])_[^_\s][^_]*_(?![\w])|https?:\/\/[^\s)>\]]+/g;
+
+function markdownLine(line, open) {
+  const spans = [];
+  const push = (text, color = null) => { if (text) spans.push([text, color]); };
+  const fence = /^\s*(```+|~~~+)\s*([\w+#-]*)/.exec(line);
+  if (open?.fence) {
+    // A fence closes with at least as many of the same mark and no language.
+    if (fence && fence[1].startsWith(open.fence) && !fence[2]) {
+      push(line, "dim");
+      return { spans, open: null };
+    }
+    if (!open.language) {
+      push(line, "ansi2");
+      return { spans, open };
+    }
+    const inner = highlightLine(open.language, line, open.inner);
+    return { spans: inner.spans, open: { ...open, inner: inner.open } };
+  }
+  if (fence) {
+    push(line, "dim");
+    const name = fence[2].toLowerCase();
+    const language = name && !MARKDOWN.has(name) ? languageOf(`code.${FENCES[name] ?? name}`) : null;
+    return { spans, open: { fence: fence[1], language, inner: null } };
+  }
+  if (/^ {0,3}#{1,6}(\s|$)/.test(line)) { push(line, "ansi5"); return { spans, open: null }; }
+  if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line) || /^\s*\|?[\s:|-]*-{3}[\s:|-]*$/.test(line)) {
+    push(line, "dim");
+    return { spans, open: null };
+  }
+  // A leading quote or list marker, then inline text.
+  const marker = /^(\s*(?:>\s?)+|\s*(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?)/.exec(line);
+  let at = 0;
+  if (marker) { push(marker[0], marker[0].includes(">") ? "dim" : "ansi4"); at = marker[0].length; }
+  const token = new RegExp(INLINE.source, "g");
+  token.lastIndex = at;
+  for (let match; (match = token.exec(line));) {
+    const [text] = match;
+    push(line.slice(at, match.index));
+    at = match.index + text.length;
+    if (text.startsWith("`")) push(text, "ansi2");
+    else if (text.startsWith("<!--")) push(text, "dim");
+    else if (/^!?\[/.test(text)) {
+      const split = text.indexOf("](") + 1;
+      push(text.slice(0, split), "ansi4");
+      push(text.slice(split), "dim");
+    } else if (text.startsWith("http")) push(text, "ansi4");
+    else if (text.startsWith("**") || text.startsWith("__")) push(text, "ansi3");
+    else push(text, "ansi6");
+  }
+  push(line.slice(at));
+  return { spans, open: null };
+}
+
 // The language of a path, or null: then its lines stay plain.
 export function languageOf(path) {
   const name = path.split("/").pop().toLowerCase();
-  const key = FILENAMES[name] ?? EXTENSIONS[name.includes(".") ? name.split(".").pop() : ""];
+  const extension = name.includes(".") ? name.split(".").pop() : "";
+  if (MARKDOWN.has(extension)) return { markdown: true };
+  const key = FILENAMES[name] ?? EXTENSIONS[extension];
   if (!key) return null;
   const language = LANGUAGES[key];
   // Longer openers first, so `--[[` wins over `--` and `"""` over `"`.
@@ -78,6 +140,7 @@ export function languageOf(path) {
 // Splits one line into [text, themeColor | null] spans. `open` is the block
 // (comment or long string) left open by the line before, or null.
 export function highlightLine(language, line, open) {
+  if (language.markdown) return markdownLine(line, open);
   const spans = [];
   const push = (text, color = null) => {
     if (!text) return;

@@ -6,6 +6,8 @@ syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 
 - `mods/git-history/`: the panel. Drag its dividers up or down to resize sections.
 - `mods/history-tabs/`: a clone of Herdr's `tabs` mod with the History button.
+- `mods/history-changes/`: a clone of Herdr's `changes` mod with the same highlighting.
+  Its `highlight.js` is a copy of the one in `git-history`: keep them the same.
 - `layouts/main-history.json`: a clone of the `main` layout with the panel added.
 
 ## Install
@@ -13,7 +15,7 @@ syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 These are copies, not links: after editing, copy again.
 
 ```sh
-cp -r mods/git-history mods/history-tabs ~/.config/herdr-app/mods/
+cp -r mods/git-history mods/history-tabs mods/history-changes ~/.config/herdr-app/mods/
 cp layouts/main-history.json ~/.config/herdr-app/layouts/
 herdr-app check ~/.config/herdr-app/mods/git-history
 herdr-app do layout.switch --name main-history
