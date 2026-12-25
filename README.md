@@ -9,6 +9,8 @@ syntax-highlighted diff (`highlight.js`; long lines scroll sideways).
 - `mods/history-tabs/`: a clone of Herdr's `tabs` mod with the History button.
 - `mods/history-changes/`: a clone of Herdr's `changes` mod with the same highlighting.
   Its `highlight.js` is a copy of the one in `git-history`: keep them the same.
+- `mods/markdown-files/`: a clone of Herdr's `files` mod. Clicking a `.md` file shows it
+  rendered; **Source** in the header shows the text.
 - `layouts/main-history.json`: a clone of the `main` layout with the panel added.
 
 ## Install

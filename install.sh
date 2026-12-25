@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Installs the Git history panel (and the highlighted Changes panel) into herdr-app.
+# Installs the Git history, highlighted Changes and Markdown-preview Files panels into herdr-app.
 set -euo pipefail
 
-MODS=(git-history history-tabs history-changes)
+MODS=(git-history history-tabs history-changes markdown-files)
 LAYOUT=main-history
 
 usage() {
